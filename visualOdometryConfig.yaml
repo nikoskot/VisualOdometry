@@ -1,0 +1,4 @@
+dataPath: .\data\KITTI_sequence_2\image_l
+gtPosesPath: .\data\KITTI_sequence_2\poses.txt
+resultsSavePath: .\\visualOdometryResults
+cameraParamsFile: .\data\KITTI_sequence_2\calib.txt
