@@ -18,6 +18,10 @@ def getParser():
     parser.add("--gtPosesPath", type=lambda p: Path(p).resolve(), default=".\data\poses.txt")
     parser.add("--resultsSavePath", type=lambda p: Path(p).resolve(), default=".\visualOdometryResults")
     parser.add("--cameraParamsFile", type=lambda p: Path(p).resolve(), default=".\data\intrinsics.json")
+    parser.add("--numFeatures", type=int, default=500, help="Number of features to detect")
+    parser.add("--tiledFeatureDetection", action='store_true', help="Whether to use tiled feature detection")
+    parser.add("--tiledGridRows", type=int, default=8, help="Number of rows in tiled feature detection grid")
+    parser.add("--tiledGridCols", type=int, default=8, help="Number of columns in tiled feature detection grid")
     return parser
 
 
@@ -81,108 +85,100 @@ def formTransformation(R, t):
         return T
 
 
-def harrisScore(img, kp, blockSize=7, k=0.04):
-    r = blockSize // 2
-    x, y = int(kp.pt[0]), int(kp.pt[1])
+# def harrisScore(img, kp, blockSize=7, k=0.04):
+#     r = blockSize // 2
+#     x, y = int(kp.pt[0]), int(kp.pt[1])
 
-    if x < r or y < r or x >= img.shape[1] - r or y >= img.shape[0] - r:
-        return 0.0
+#     if x < r or y < r or x >= img.shape[1] - r or y >= img.shape[0] - r:
+#         return 0.0
 
-    patch = img[y - r:y + r + 1, x - r:x + r + 1]
+#     patch = img[y - r:y + r + 1, x - r:x + r + 1]
 
-    Ix = cv.Sobel(patch, cv.CV_32F, 1, 0, ksize=3)
-    Iy = cv.Sobel(patch, cv.CV_32F, 0, 1, ksize=3)
+#     Ix = cv.Sobel(patch, cv.CV_32F, 1, 0, ksize=3)
+#     Iy = cv.Sobel(patch, cv.CV_32F, 0, 1, ksize=3)
 
-    a = np.sum(Ix * Ix)
-    b = np.sum(Ix * Iy)
-    c = np.sum(Iy * Iy)
+#     a = np.sum(Ix * Ix)
+#     b = np.sum(Ix * Iy)
+#     c = np.sum(Iy * Iy)
 
-    det = a * c - b * b
-    trace = a + c
-    return det - k * trace * trace
+#     det = a * c - b * b
+#     trace = a + c
+#     return det - k * trace * trace
 
 
 def getTiledFeatures(
     image,
     featureDetector,
-    maxFeatures=3000,
-    gridRows=8,
-    gridCols=8,
-    pyramidLevels=3
+    maxFeatures,
+    gridRows,
+    gridCols
     ):
 
     keypointsOut = []
 
-    # 1. Build pyramid
-    pyramid = [image]
-    for _ in range(1, pyramidLevels):
-        pyramid.append(cv.pyrDown(pyramid[-1]))
+    # Detection
+    kps = featureDetector.detect(image, None)
+    if not kps:
+        return keypointsOut
 
-    featuresPerLevel = maxFeatures // pyramidLevels
+    # Grid setup
+    h, w = image.shape
+    cellH = h / gridRows
+    cellW = w / gridCols
+    perCell = max(1, maxFeatures // (gridRows * gridCols))
 
-    for lvl, img in enumerate(pyramid):
+    grid = [[] for _ in range(gridRows * gridCols)]
 
-        # 2. FAST over-detection
-        kps = featureDetector.detect(img, None)
-        if not kps:
-            continue
+    # Assign to grid
+    for kp in kps:
+        c = min(int(kp.pt[0] / cellW), gridCols - 1)
+        r = min(int(kp.pt[1] / cellH), gridRows - 1)
+        grid[r * gridCols + c].append(kp)
 
-        # 3. Harris ranking
-        for kp in kps:
-            kp.response = harrisScore(img, kp)
-
-        # 4. Grid setup
-        h, w = img.shape
-        cellH = h / gridRows
-        cellW = w / gridCols
-        perCell = max(1, featuresPerLevel // (gridRows * gridCols))
-
-        grid = [[] for _ in range(gridRows * gridCols)]
-
-        # 5. Assign to grid
-        for kp in kps:
-            c = min(int(kp.pt[0] / cellW), gridCols - 1)
-            r = min(int(kp.pt[1] / cellH), gridRows - 1)
-            grid[r * gridCols + c].append(kp)
-
-        # 6. Select top-K per cell
-        scale = 2 ** lvl
-        for cell in grid:
-            cell.sort(key=lambda x: x.response, reverse=True)
-            for kp in cell[:perCell]:
-                kp.pt = (kp.pt[0] * scale, kp.pt[1] * scale)
-                kp.octave = lvl
-                keypointsOut.append(kp)
+    # Select top-K per cell
+    for cell in grid:
+        cell.sort(key=lambda x: x.response, reverse=True)
+        for kp in cell[:perCell]:
+            keypointsOut.append(kp)
 
     return keypointsOut
 
 
-def computeORBDescriptors(image, keypoints):
-    orb = cv.ORB_create()
-    keypoints, descriptors = orb.compute(image, keypoints)
-    return keypoints, descriptors
+# def computeORBDescriptors(image, keypoints):
+#     orb = cv.ORB_create()
+#     keypoints, descriptors = orb.compute(image, keypoints)
+#     return keypoints, descriptors
 
 
-def getMatches(t, images, featureDetector, featuresMatcher):
+def getMatches(t, images, numFeatures, tiledFeatureDetection, tiledGridRows, tiledGridCols):
+    # Initialize detector and matcher
+    featureDetector = cv.ORB_create(numFeatures)
+    featureMatcher = cv.BFMatcher.create(cv.NORM_HAMMING, crossCheck=True)
 
     # Detect and compute ORB keypoints and descriptors for previous and current images
-    # kp1, des1 = featureDetector.detectAndCompute(images[t-1], None)
-    # kp2, des2 = featureDetector.detectAndCompute(images[t], None)
-    # Detect and compute TILED ORB keypoints and descriptors for previous and current images
-    kp1 = getTiledFeatures(images[t-1], featureDetector)
-    kp2 = getTiledFeatures(images[t], featureDetector)
-    kp1, des1 = computeORBDescriptors(images[t-1], kp1)
-    kp2, des2 = computeORBDescriptors(images[t], kp2)
+    if tiledFeatureDetection:
+        kp1 = getTiledFeatures(images[t-1], featureDetector, maxFeatures=numFeatures, gridRows=tiledGridRows, gridCols=tiledGridCols)
+        kp2 = getTiledFeatures(images[t], featureDetector, maxFeatures=numFeatures, gridRows=tiledGridRows, gridCols=tiledGridCols)
+        kp1, des1 = featureDetector.compute(images[t-1], kp1)
+        kp2, des2 = featureDetector.compute(images[t], kp2)
+    else:
+        kp1, des1 = featureDetector.detectAndCompute(images[t-1], None)
+        kp2, des2 = featureDetector.detectAndCompute(images[t], None)
     # print(des1)
     # print(des2)
 
-    matches = featuresMatcher.knnMatch(des1, des2, k=2)
+    matches = featureMatcher.knnMatch(des1, des2, k=1)
 
-    # Apply ratio test
+    # # Apply ratio test
+    # good = []
+    # for m,n in matches:
+    #     if m.distance < 0.5*n.distance:
+    #         good.append([m])
+
     good = []
-    for m,n in matches:
-        if m.distance < 0.5*n.distance:
-            good.append([m])
+    for m in matches:
+        if m:
+            good.append(m)
 
     matches1 = np.float32([ kp1[m[0].queryIdx].pt for m in good ])
     matches2 = np.float32([ kp2[m[0].trainIdx].pt for m in good ])
@@ -262,17 +258,8 @@ def getPose(matchesPrev, matchesCurr, K, P):
     return transform
 
 
-def visualOdometry(images, gtPoses, K, P):
-    # Initialize detector and matcher
-    # featureDetector = cv.ORB_create(3000)
-    # FLANN_INDEX_LSH = 6
-    # indexParams = dict(algorithm=FLANN_INDEX_LSH, table_number=6, key_size=12, multi_probe_level=1)
-    # searchParams = dict(checks=50)
-    # featuresMatcher = cv.FlannBasedMatcher(indexParams=indexParams, searchParams=searchParams)
-    # Initialize detector and matcher for tiled features
-    featureDetector = cv.FastFeatureDetector_create()
-    featuresMatcher = cv.BFMatcher()
-
+def visualOdometry(images, gtPoses, K, P, numFeatures, tiledFeatureDetection, tiledGridRows, tiledGridCols):
+    
     rr.log("/camera", rr.Pinhole(resolution=[images[0].shape[1], images[0].shape[0]], focal_length=[K[0,0], K[1,1]], principal_point=[K[0, 2], K[1, 2]]), static=True)
 
     gtTrajectory = []
@@ -285,7 +272,7 @@ def visualOdometry(images, gtPoses, K, P):
         if t == 0:
             currentPose = gtPoses[t]
         else:
-            matchesPrev, matchesCurr = getMatches(t, images, featureDetector, featuresMatcher)
+            matchesPrev, matchesCurr = getMatches(t, images, numFeatures, tiledFeatureDetection, tiledGridRows, tiledGridCols)
             transform = getPose(matchesPrev, matchesCurr, K, P)
             currentPose = np.matmul(currentPose, np.linalg.inv(transform))
 
@@ -331,7 +318,14 @@ def main():
     rr.init("Visual Odometry", spawn=True)
     rr.log("/", rr.ViewCoordinates.RIGHT_HAND_Y_DOWN, static=True)
 
-    visualOdometry(images, gtPoses, K, P)
+    visualOdometry(images, 
+                   gtPoses, 
+                   K, 
+                   P, 
+                   args.numFeatures, 
+                   args.tiledFeatureDetection, 
+                   args.tiledGridRows, 
+                   args.tiledGridCols)
 
 
 if __name__ == '__main__':

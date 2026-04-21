@@ -2,3 +2,9 @@ dataPath: .\data\KITTI_sequence_2\image_l
 gtPosesPath: .\data\KITTI_sequence_2\poses.txt
 resultsSavePath: .\\visualOdometryResults
 cameraParamsFile: .\data\KITTI_sequence_2\calib.txt
+
+# Feature detection parameters
+numFeatures: 3000 # The total number of features to detect across the entire image.
+tiledFeatureDetection: True
+tiledGridRows: 8
+tiledGridCols: 8
